@@ -3,7 +3,7 @@
 * [Ghidra scripts](./ghidra/). Tested on 12.0.4.
     * Symlink files from `./ghidra/src/` to `$HOME/ghidra_scripts/`;
     * Add `./ghidra/test/` as a source directory in a Ghidra Script Project;
-* [MAME plugins](./mame/)
+* [MAME patches and plugins](./mame/)
 
 ## [BackTaint](./ghidra/src/BackTaint.java)
 
@@ -147,6 +147,10 @@ Coverage-guided fuzzer engine, using a MAME plugin as harness for fuzzing emulat
 **TODO:**
 * Support more input patterns and seed selection for generating fuzz data;
 * Capture full emulated state on snapshots for resetting driver under test or later review;
+
+## [MAME Tenet tracer](./mame/patches/2-add-tenet-tracer.diff)
+
+An implementation of a [Tenet](https://github.com/gaasedelen/tenet) tracer, with the end-goal of being compatible with [Ghidra's TenetPlusPlus trace format](https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.2_build/Ghidra/Configurations/Public_Release/src/global/docs/WhatsNew.md#beta-support-for-timeless-debugging) (WIP: Outputs in original trace format).
 
 ## Acks
 

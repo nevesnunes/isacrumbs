@@ -1,0 +1,356 @@
+diff --git a/scripts/src/emu.lua b/scripts/src/emu.lua
+index dd9152e0e2d..b93cf07ccba 100644
+--- a/scripts/src/emu.lua
++++ b/scripts/src/emu.lua
+@@ -216,6 +216,8 @@ files {
+ 	MAME_DIR .. "src/emu/sound.h",
+ 	MAME_DIR .. "src/emu/speaker.cpp",
+ 	MAME_DIR .. "src/emu/speaker.h",
++	MAME_DIR .. "src/emu/tenet_tracer.cpp",
++	MAME_DIR .. "src/emu/tenet_tracer.h",
+ 	MAME_DIR .. "src/emu/tilemap.cpp",
+ 	MAME_DIR .. "src/emu/tilemap.h",
+ 	MAME_DIR .. "src/emu/uiinput.cpp",
+diff --git a/src/emu/debug/debugcpu.cpp b/src/emu/debug/debugcpu.cpp
+index 1fdcea395af..7fbcf6dd107 100644
+--- a/src/emu/debug/debugcpu.cpp
++++ b/src/emu/debug/debugcpu.cpp
+@@ -862,6 +862,12 @@ void device_debug::instruction_hook(offs_t curpc)
+ 	running_machine &machine = m_device.machine();
+ 	debugger_cpu &debugcpu = machine.debugger().cpu();
+ 
++	if (debugcpu.live_cpu() != nullptr) {
++		std::string tag = debugcpu.live_cpu()->tag();
++		machine.debugger().tracer().flush(*debugcpu.live_cpu());
++		machine.debugger().tracer().log_pc(tag, curpc);
++	}
++
+ 	// note that we are in the debugger code
+ 	debugcpu.set_within_instruction(true);
+ 
+diff --git a/src/emu/debugger.cpp b/src/emu/debugger.cpp
+index 6be6a75ab48..331432730cf 100644
+--- a/src/emu/debugger.cpp
++++ b/src/emu/debugger.cpp
+@@ -65,6 +65,7 @@ debugger_manager::debugger_manager(running_machine &machine)
+ 	m_cpu = std::make_unique<debugger_cpu>(machine);
+ 	m_console = std::make_unique<debugger_console>(machine);
+ 	m_commands = std::make_unique<debugger_commands>(machine, cpu(), console());
++	m_tenet_tracer = std::make_unique<tenet_tracer>(machine);
+ 
+ 	g_machine = &machine;
+ 
+@@ -75,6 +76,8 @@ debugger_manager::debugger_manager(running_machine &machine)
+ 
+ 	/* initialize osd debugger features */
+ 	machine.osd().init_debugger();
++
++	m_tenet_tracer->install_taps();
+ }
+ 
+ /*-------------------------------------------------
+diff --git a/src/emu/debugger.h b/src/emu/debugger.h
+index ce712dc2a9b..5056e82f17d 100644
+--- a/src/emu/debugger.h
++++ b/src/emu/debugger.h
+@@ -36,6 +36,7 @@ public:
+ 	debugger_commands &commands() const { return *m_commands; }
+ 	debugger_cpu &cpu() const { return *m_cpu; }
+ 	debugger_console &console() const { return *m_console; }
++	tenet_tracer &tracer() const { return *m_tenet_tracer; }
+ 
+ private:
+ 	running_machine &   m_machine;
+@@ -43,6 +44,7 @@ private:
+ 	std::unique_ptr<debugger_commands> m_commands;
+ 	std::unique_ptr<debugger_cpu> m_cpu;
+ 	std::unique_ptr<debugger_console> m_console;
++	std::unique_ptr<tenet_tracer> m_tenet_tracer;
+ };
+ 
+ 
+diff --git a/src/emu/emu.h b/src/emu/emu.h
+index 9fdb98e0fda..06996285b08 100644
+--- a/src/emu/emu.h
++++ b/src/emu/emu.h
+@@ -71,6 +71,7 @@
+ #include "divideo.h"
+ #include "dinvram.h"
+ #include "schedule.h"
++#include "tenet_tracer.h"
+ 
+ // machine and driver configuration
+ #include "mconfig.h"
+diff --git a/src/emu/tenet_tracer.cpp b/src/emu/tenet_tracer.cpp
+new file mode 100644
+index 00000000000..997b4e2f785
+--- /dev/null
++++ b/src/emu/tenet_tracer.cpp
+@@ -0,0 +1,228 @@
++#include "emu.h"
++#include "tenet_tracer.h"
++
++tenet_tracer::tenet_tracer(running_machine &machine)
++    : m_machine(machine)
++{
++    m_enabled = osd_getenv("TENET_ENABLED") != nullptr;
++}
++
++tenet_tracer::~tenet_tracer()
++{
++}
++
++void tenet_tracer::flush(device_t &device)
++{
++    if (!m_enabled) {
++        return;
++    }
++
++    std::string line;
++
++    // FIXME: First flush is initial state, not instruction logic.
++    device_state_interface *state = nullptr;
++    device.interface(state);
++    if (state) {
++        const device_state_entry pc = *state->state_find_entry(STATE_GENPC);
++        line += util::string_format("%s=0x%08x", pc.symbol(), m_pc);
++
++        for (auto &entry_ptr : state->state_entries()) {
++            device_state_entry e = *entry_ptr.get();
++            // FIXME: Blacklist depends on CPU device.
++            if (e.index() == STATE_GENPC || strcmp(e.symbol(), "CURPC") == 0 || strcmp(e.symbol(), "PC") == 0) {
++                continue;
++            }
++
++            u64 val = state->state_int(e.index());
++            if (m_state[e.index()] != val) {
++                m_state[e.index()] = val;
++                line += util::string_format(",%s=0x%08x", e.symbol(), val);
++            }
++        }
++    }
++
++    for (const auto &op : m_memory_ops[device.tag()]) {
++        line += "," + op;
++    }
++    m_memory_ops[device.tag()].clear();
++
++    // TODO: Replace with configurable ostream.
++    osd_printf_info(line + "\n");
++}
++
++
++void tenet_tracer::install_taps()
++{
++    if (!m_enabled) {
++        return;
++    }
++
++    for (device_t &device : m_machine.root_device().subdevices()) {
++        auto *memory = dynamic_cast<device_memory_interface *>(&device);
++        if (!memory) {
++            continue;
++        }
++
++        for (int i = 0; memory->max_space_count() > i; ++i) {
++            if (memory->has_space(i)) {
++                std::string tag = device.tag();
++                address_space &space = memory->space(i);
++                if (space.data_width() == 8) {
++                    osd_printf_verbose("install_taps_u8 on '%s'\n", space.name());
++                    install_taps_u8(tag, space);
++                } else if (space.data_width() == 16) {
++                    osd_printf_verbose("install_taps_u16 on '%s'\n", space.name());
++                    install_taps_u16(tag, space);
++                } else if (space.data_width() == 32) {
++                    osd_printf_verbose("install_taps_u32 on '%s'\n", space.name());
++                    install_taps_u32(tag, space);
++                } else if (space.data_width() == 64) {
++                    osd_printf_verbose("install_taps_u64 on '%s'\n", space.name());
++                    install_taps_u64(tag, space);
++                }
++            }
++        }
++    }
++}
++
++void tenet_tracer::install_taps_u8(std::string &tag, address_space &space)
++{
++    memory_passthrough_handler r8;
++    space.install_read_tap(
++        0,
++        space.addrmask(),
++        "tenet_r8",
++        [this, tag] (offs_t offset, u8 &data, u8 mem_mask)
++        {
++            if (!m_machine.side_effects_disabled() && !is_instruction_fetch(tag, offset)) {
++                m_memory_ops[tag].push_back(util::string_format("mr=0x%08x:%02x", offset, data & mem_mask));
++            }
++        },
++        &r8
++    );
++
++    memory_passthrough_handler w8;
++    space.install_write_tap(
++        0,
++        space.addrmask(),
++        "tenet_w8",
++        [this, tag] (offs_t offset, u8 &data, u8 mem_mask)
++        {
++            m_memory_ops[tag].push_back(util::string_format("mw=0x%08x:%02x", offset, data & mem_mask));
++        },
++        &w8
++    );
++
++    m_taps[tag].push_back(r8);
++    m_taps[tag].push_back(w8);
++}
++
++void tenet_tracer::install_taps_u16(std::string &tag, address_space &space)
++{
++    memory_passthrough_handler r16;
++    space.install_read_tap(
++        0,
++        space.addrmask(),
++        "tenet_r16",
++        [this, tag] (offs_t offset, u16 &data, u16 mem_mask)
++        {
++            if (!m_machine.side_effects_disabled() && !is_instruction_fetch(tag, offset)) {
++                m_memory_ops[tag].push_back(util::string_format("mr=0x%08x:%04x", offset, data & mem_mask));
++            }
++        },
++        &r16
++    );
++
++    memory_passthrough_handler w16;
++    space.install_write_tap(
++        0,
++        space.addrmask(),
++        "tenet_w16",
++        [this, tag] (offs_t offset, u16 &data, u16 mem_mask)
++        {
++            m_memory_ops[tag].push_back(util::string_format("mw=0x%08x:%04x", offset, data & mem_mask));
++        },
++        &w16
++    );
++
++    m_taps[tag].push_back(r16);
++    m_taps[tag].push_back(w16);
++}
++
++void tenet_tracer::install_taps_u32(std::string &tag, address_space &space)
++{
++    memory_passthrough_handler r32;
++    space.install_read_tap(
++        0,
++        space.addrmask(),
++        "tenet_r32",
++        [this, tag] (offs_t offset, u32 &data, u32 mem_mask)
++        {
++            if (!m_machine.side_effects_disabled() && !is_instruction_fetch(tag, offset)) {
++                m_memory_ops[tag].push_back(util::string_format("mr=0x%08x:%08x", offset, data & mem_mask));
++            }
++        },
++        &r32
++    );
++
++    memory_passthrough_handler w32;
++    space.install_write_tap(
++        0,
++        space.addrmask(),
++        "tenet_w32",
++        [this, tag] (offs_t offset, u32 &data, u32 mem_mask)
++        {
++            m_memory_ops[tag].push_back(util::string_format("mw=0x%08x:%08x", offset, data & mem_mask));
++        },
++        &w32
++    );
++
++    m_taps[tag].push_back(r32);
++    m_taps[tag].push_back(w32);
++}
++
++void tenet_tracer::install_taps_u64(std::string &tag, address_space &space)
++{
++    memory_passthrough_handler r64;
++    space.install_read_tap(
++        0,
++        space.addrmask(),
++        "tenet_r64",
++        [this, tag] (offs_t offset, u64 &data, u64 mem_mask)
++        {
++            if (!m_machine.side_effects_disabled() && !is_instruction_fetch(tag, offset)) {
++                m_memory_ops[tag].push_back(util::string_format("mr=0x%08x:%010lx", offset, data & mem_mask));
++            }
++        },
++        &r64
++    );
++
++    memory_passthrough_handler w64;
++    space.install_write_tap(
++        0,
++        space.addrmask(),
++        "tenet_w64",
++        [this, tag] (offs_t offset, u64 &data, u64 mem_mask)
++        {
++            m_memory_ops[tag].push_back(util::string_format("mw=0x%08x:%010lx", offset, data & mem_mask));
++        },
++        &w64
++    );
++
++    m_taps[tag].push_back(r64);
++    m_taps[tag].push_back(w64);
++}
++
++void tenet_tracer::log_pc(std::string &tag, offs_t address)
++{
++    if (!m_enabled) {
++        return;
++    }
++
++    m_pc = address;
++}
++
++bool tenet_tracer::is_instruction_fetch(const std::string &tag, offs_t offset)
++{
++    return m_memory_ops[tag].empty() && offset == 0;
++}
+\ No newline at end of file
+diff --git a/src/emu/tenet_tracer.h b/src/emu/tenet_tracer.h
+new file mode 100644
+index 00000000000..55737d45337
+--- /dev/null
++++ b/src/emu/tenet_tracer.h
+@@ -0,0 +1,32 @@
++#ifndef MAME_EMU_TENET_TRACER_H
++#define MAME_EMU_TENET_TRACER_H
++
++#pragma once
++
++class tenet_tracer
++{
++public:
++    tenet_tracer(running_machine &machine);
++    ~tenet_tracer();
++
++    void flush(device_t &device);
++    void install_taps();
++    void install_taps_u8(std::string &tag, address_space &space);
++    void install_taps_u16(std::string &tag, address_space &space);
++    void install_taps_u32(std::string &tag, address_space &space);
++    void install_taps_u64(std::string &tag, address_space &space);
++    void log_pc(std::string &tag, offs_t address);
++
++    bool is_instruction_fetch(const std::string &tag, offs_t offset);
++
++private:
++    bool m_enabled;
++
++    running_machine &m_machine;
++    offs_t m_pc;
++    std::unordered_map<int, u64> m_state;
++    std::unordered_map<std::string, std::vector<std::string> > m_memory_ops;
++    std::unordered_map<std::string, std::vector<memory_passthrough_handler> > m_taps;
++};
++
++#endif // MAME_EMU_TENET_TRACER_H
