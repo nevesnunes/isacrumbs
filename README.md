@@ -150,7 +150,19 @@ Coverage-guided fuzzer engine, using a MAME plugin as harness for fuzzing emulat
 
 ## [MAME Tenet tracer](./mame/patches/2-add-tenet-tracer.diff)
 
-An implementation of a [Tenet](https://github.com/gaasedelen/tenet) tracer, with the end-goal of being compatible with [Ghidra's TenetPlusPlus trace format](https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.2_build/Ghidra/Configurations/Public_Release/src/global/docs/WhatsNew.md#beta-support-for-timeless-debugging) (WIP: Outputs in original trace format).
+An implementation of a [Tenet](https://github.com/gaasedelen/tenet) tracer that outputs in [Ghidra's TenetPlusPlus format](https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.2_build/Ghidra/Configurations/Public_Release/src/global/docs/WhatsNew.md#beta-support-for-timeless-debugging).
+
+**Example:** SuperH4 trace:
+
+```
+tid=0,PC=0xa0000004,R0=0x8000a55a,EA=0xa000000c,mr=0x0000000c:5aa50080
+tid=0,PC=0xa0000006
+tid=0,PC=0xa0000008,EA=0x8000a55a,mr=0x00000008:2b40
+tid=0,PC=0xa000000a,mr=0x0000000a:0900
+tid=0,PC=0x8000a55a,R0=0xa1000100,EA=0x8000a5ca,mr=0x0000a55a:2ed0,mr=0x0000a5ca:000100a1
+```
+
+**Usage:** Run MAME with env var `TENET_ENABLED=1`.
 
 ## Acks
 
