@@ -83,10 +83,10 @@ index 9fdb98e0fda..06996285b08 100644
  #include "mconfig.h"
 diff --git a/src/emu/tenet_tracer.cpp b/src/emu/tenet_tracer.cpp
 new file mode 100644
-index 00000000000..57c85a5a257
+index 00000000000..61542746bd6
 --- /dev/null
 +++ b/src/emu/tenet_tracer.cpp
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,368 @@
 +#include "emu.h"
 +#include "tenet_tracer.h"
 +
@@ -94,11 +94,60 @@ index 00000000000..57c85a5a257
 +	: m_machine(machine)
 +{
 +	m_enabled = osd_getenv("TENET_ENABLED") != nullptr;
-+	m_pc = 0;
++
++	const char *output_path = osd_getenv("TENET_OUTPUT_FILE");
++	if (m_enabled && output_path && *output_path) {
++		m_output_path = output_path;
++	}
++
++	int id = 0;
++	for (device_t &device : m_machine.root_device().subdevices()) {
++		if (dynamic_cast<cpu_device *>(&device)) {
++			m_cpu_ids.emplace(device.tag(), id++);
++		}
++	}
 +}
 +
 +tenet_tracer::~tenet_tracer()
 +{
++	for (auto &[tag, stream] : m_output) {
++		if (stream && stream->is_open()) {
++			// Flush pending lines.
++			stream->close();
++		}
++	}
++
++	m_output.clear();
++}
++
++std::ostream &tenet_tracer::output_stream(const std::string &tag)
++{
++	auto it = m_output.find(tag);
++	if (it != m_output.end()) {
++		return *it->second;
++	}
++
++	// Use the CPU tag as a filename suffix.
++	std::string filename = m_output_path + "." + tag + ".tenet";
++	filename.erase(std::remove(filename.begin(), filename.end(), ':'), filename.end());
++
++	auto stream = std::make_unique<std::ofstream>(
++		filename,
++		std::ios::out | std::ios::trunc
++	);
++	if (!stream->is_open()) {
++		osd_printf_error(
++			"TENET: Failed to open output file '%s'\n",
++			filename.c_str()
++		);
++
++		return std::cout;
++	}
++
++	auto &result = *stream;
++	m_output.emplace(tag, std::move(stream));
++
++	return result;
 +}
 +
 +void tenet_tracer::flush(device_t &device)
@@ -108,18 +157,24 @@ index 00000000000..57c85a5a257
 +	}
 +
 +	// Checked by `TenetPlusPlusLoader#isTenetPlusPlusFile`.
-+	std::string line = "tid=0";
++	// Assume each CPU has a single core, mapped to distinct thread IDs.
++	const std::string &tag = device.tag();
++	auto it = m_cpu_ids.find(tag);
++	if (it == m_cpu_ids.end()) {
++		fatalerror("CPU '%s' has no assigned thread ID\n", tag.c_str());
++	}
++	std::string line = util::string_format("tid=%d", it->second);
 +
 +	// Must match Ghidra's `.processor_spec.programcounter.["@register"]`,
 +	// checked via `lang.getProgramCounter().getName()`.
-+	if (m_pc_sym.empty()) {
-+        m_pc_sym = "PC";
++	if (m_pc_sym[tag].empty()) {
++		m_pc_sym[tag] = "PC";
 +		if (auto cpu = dynamic_cast<cpu_device *>(&device)) {
 +			auto shortname = cpu->type().shortname();
 +			if (std::regex_match(shortname, s_x86_16_regex)) {
-+				m_pc_sym = "EIP";
++				m_pc_sym[tag] = "EIP";
 +			} else if (std::regex_match(shortname, s_x86_32_regex)) {
-+				m_pc_sym = "RIP";
++				m_pc_sym[tag] = "RIP";
 +			}
 +		}
 +	}
@@ -129,7 +184,7 @@ index 00000000000..57c85a5a257
 +	device.interface(state);
 +	if (state) {
 +		const device_state_entry pc = *state->state_find_entry(STATE_GENPC);
-+		line += util::string_format(",%s=0x%08x", m_pc_sym, m_pc);
++		line += util::string_format(",%s=0x%08x", m_pc_sym[tag], m_pc[tag]);
 +
 +		for (auto &entry_ptr : state->state_entries()) {
 +			device_state_entry e = *entry_ptr.get();
@@ -139,8 +194,8 @@ index 00000000000..57c85a5a257
 +			}
 +
 +			u64 val = state->state_int(e.index());
-+			if (m_state[e.index()] != val) {
-+				m_state[e.index()] = val;
++			if (m_state[tag][e.index()] != val) {
++				m_state[tag][e.index()] = val;
 +				line += util::string_format(",%s=0x%08x", e.symbol(), val);
 +			}
 +		}
@@ -151,8 +206,13 @@ index 00000000000..57c85a5a257
 +	}
 +	m_memory_ops[device.tag()].clear();
 +
-+	// TODO: For each CPU, output to a distinct configurable ostream.
-+	osd_printf_info(line + "\n");
++	line += "\n";
++	if (!m_output_path.empty()) {
++		std::ostream &out = output_stream(device.tag());
++		out << line;
++	} else {
++		osd_printf_info("%s", line.c_str());
++	}
 +}
 +
 +
@@ -343,7 +403,7 @@ index 00000000000..57c85a5a257
 +		return;
 +	}
 +
-+	m_pc = address;
++	m_pc[tag] = address;
 +}
 +
 +bool tenet_tracer::is_instruction_fetch(const std::string &tag, offs_t offset)
@@ -397,15 +457,18 @@ index 00000000000..57c85a5a257
 +}
 diff --git a/src/emu/tenet_tracer.h b/src/emu/tenet_tracer.h
 new file mode 100644
-index 00000000000..086eef9e6ca
+index 00000000000..bb9c2f4d6f6
 --- /dev/null
 +++ b/src/emu/tenet_tracer.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +#ifndef MAME_EMU_TENET_TRACER_H
 +#define MAME_EMU_TENET_TRACER_H
 +
 +#pragma once
 +
++#include <algorithm>
++#include <fstream>
++#include <iostream>
 +#include <regex>
 +
 +class tenet_tracer
@@ -438,13 +501,18 @@ index 00000000000..086eef9e6ca
 +		R"(^(I386|I486|PENTIUM).*)",
 +		std::regex::icase};
 +
++	std::ostream &output_stream(const std::string &tag);
++
 +	bool m_enabled;
++	std::string m_output_path;
++	std::unordered_map<std::string, std::unique_ptr<std::ofstream>> m_output;
 +
 +	running_machine &m_machine;
 +
-+	offs_t m_pc;
-+	std::string m_pc_sym;
-+	std::unordered_map<int, u64> m_state;
++	std::unordered_map<std::string, offs_t> m_pc;
++	std::unordered_map<std::string, std::string> m_pc_sym;
++	std::unordered_map<std::string, int> m_cpu_ids;
++	std::unordered_map<std::string, std::unordered_map<int, u64>> m_state;
 +	std::unordered_map<std::string, std::vector<std::string> > m_memory_ops;
 +	std::unordered_map<std::string, std::vector<memory_passthrough_handler> > m_taps;
 +};

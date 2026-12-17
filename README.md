@@ -162,8 +162,23 @@ tid=0,PC=0xa000000a,mr=0x0000000a:0900
 tid=0,PC=0x8000a55a,R0=0xa1000100,EA=0x8000a5ca,mr=0x0000a55a:2ed0,mr=0x0000a5ca:000100a1
 ```
 
-**Usage:** Run MAME with env var `TENET_ENABLED=1`.
+**Usage:** 
+
+* Run MAME with env var `TENET_ENABLED=1`, optionally output to prefix path with env var `TENET_OUTPUT_FILE=$HOME/foo`;
+* Post-process trace to output register entries as defined in the target Ghidra Processor Module (e.g. [SuperH4](./mame/bin/tenet_converter.sh4.py));
+* Add trace to Ghidra via `Debugger > File > Import` (must be recognized as Tenet format);
+
+MAME drivers may remap ROM physical address ranges. Each of these dynamic ranges needs to be manually defined in Ghidra via `Debugger > Static Mappings`:
+
+<img src="./ghidra/examples/dbg_maps.png">
+
+Other Ghidra idiosyncrasies to be aware of (maybe FIXME):
+
+* Listing bytes are zeroed (stepping in emulator gives "Unknown disassembly error");
+* Dynamic bytes are populated with image bytes (after manually defining mappings);
+* There's no "run until memory breakpoint" on Control Trace, but we can select an address on the Memory view and `Go to > Next > Memory Access`...
+* ...which is also followed on the Listing view, although this can be workaround via `Window > Debugger > New Memory View` (this second Dynamic Bytes window will be detached but still updated when moving through time);
 
 ## Acks
 
-* [1-remove-integrity-checks.patch](./mame/patches/1-remove-integrity-checks.patch) originated from [rad_sbw](https://github.com/widberg/rad_sbw/tree/master/patches/mame);
+* [1-remove-integrity-checks.patch](./mame/patches/1-remove-integrity-checks.patch) originated from [rad_sbw](https://github.com/widberg/rad_sbw/tree/master/patches/mame) (check out its other (definitely more interesting) patches!);
